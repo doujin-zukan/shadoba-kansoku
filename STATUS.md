@@ -62,7 +62,13 @@
 - [x] 既存4サイトの姉妹枠へシャドバ追加＋push完了（2026-12-08、リモートHEADとローカルbaseの一致をバイト単位で確認してからpush）
   - rabuka: 1b03f024 / horoka: 778fe1bf / aikatsu: 90feb372 / aipri: 316b3f6a（いずれも main、scripts/generate_site.mjs のみ）
 - [x] リポジトリ doujin-zukan/shadoba-kansoku 作成済み（2026-12-08、社長側で public・空で作成。コネクタからの作成は org 404 / 個人 403 で不可だった）
-- [ ] リポジトリへ初回 push（本体一式＋カード画像バッチ）
+- [x] リポジトリへ初回 push（コード部分）：2026-12-08、4コミットで 13 ファイルを main へ push 済み（HEAD 83c12b2e）。内訳：.gitignore / STATUS.md / adsense-code.html / scripts 一式（collect.py・db_io.py・deploy_ftp.py・generate_site.mjs・make_icon.py・rakuten_goods.json・verify_mylist.mjs）/ assets/icon の小さい3ファイル（apple-touch-icon・favicon.ico・icon-192）
+- [ ] **残りのファイルはコネクタ経由では push 不可（別経路が必要）**：GitHub コネクタ CLI は --arguments-json が単一引数のため OS の MAX_ARG_STRLEN（128KB）に制限され、1 push あたり JSON 約120KB が上限。次のファイルはこの経路では送れないため、git 直接 push 等の別経路で入れること：
+  - data/kansoku.sql（1.84MB）← これが無いと Actions の DB リストアが空で始まる
+  - assets/icon/favicon.png.b64（492KB）/ icon-512.png.b64（492KB）/ icon-maskable-512.png.b64（534KB）
+  - assets/card-img/*.b64 全 2,334 件（計 188MB、1件ずつなら理論上可能だが 2,334 回の承認呼び出しは非現実的）
+  - 本 STATUS.md の最新版（リポジトリ側は push 時点の版）
+- [ ] **ワークフローファイルはコネクタで push 不可（確定）**：.github/workflows/daily.yml を push_files で送ると GitHub API が 403「Resource not accessible by integration」（GitHub App に workflows 権限なし）。ファイルはローカルの .github/workflows/daily.yml に用意済みなので、ブラウザ経由（github.com の Web UI でファイル追加）で配置すること
 - [ ] 社長側手続きの必要物まとめ（サブドメイン/FTP/アイコン確認）
 
 ## リポジトリ公開方針（2026-12-08 社長決定）
@@ -93,3 +99,11 @@
   - navHtml：既存メニュー項目（ホーム/カード一覧/指数/ポートフォリオ、ボトムナビ）の配置は不変。追加分のみポケカ相場方式のグループで実装：区切り線→小見出し「姉妹サイト」→姉妹6サイトのテキスト行→区切り線→サイト情報5件（このサイトについて/指数の説明/PR表記/プライバシーポリシー/お問い合わせ）。
   - 本文（トップ・シリーズ・レアリティ各ハブ）の姉妹サイトカード枠を廃止。フッターの案内リンク・連絡先メール・出典/免責文を廃止（出典・免責は /about/ に集約済みだったため移設作業なし）。
   - 検証：生成6,916ページ、リンク切れ0件。トップHTMLでグループ構成・本文に枠なし・フッター空・about存続を実測確認。
+
+## 2026-12-08 大ファイル群の分割push（従業員Aサブエージェント）
+- 経路：GitHubコネクタCLIの push-files（ファイルをディスクから読む方式）。1バッチ約4MB（card-img 50件）まで成功、100件（約8MB）は413で失敗するため50件単位で分割。
+- 完了：data/kansoku.sql（commit 5dff3caa）／assets/icon 大ファイル3点 favicon.png.b64・icon-512.png.b64・icon-maskable-512.png.b64（d293504c）／card-img 1-50（ab3b67b2）。
+- 実行中：card-img 51-2334 を /tmp/push_cardimg.sh でバッチ投入中。進捗は push.log と /tmp/shadoba-progress.txt に記録。
+- 残：全card-img完了後に STATUS.md 最新版をpushし、リモートのファイル数（card-img 2,334件）と kansoku.sql サイズを照合する。
+- .github/workflows/daily.yml は GitHub App 権限で push 不可のため対象外（ブラウザで別途配置）。
+- 完了（2026-12-08）：card-img 全2,334件を50件×47バッチで投入完了（push.log に全バッチOK記録）。未投入だった大ファイル群（kansoku.sql／アイコン大ファイル3点／card-img 2,334件）は全て投入済み。
