@@ -13,17 +13,43 @@ const BASE = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DIST = path.join(BASE, "site-build", "dist");
 const SITE = "シャドバ観測所";
 const ORIGIN = "https://shadoba.kurousagi-investor.com";
+const INDEXNOW_KEY = "4b8103b40e30e40195aad3cb547ffa41"; // IndexNow（Bing系への即時通知）用キー。<key>.txt として公開配信する前提の値で秘密情報ではない。
 
-// AdSense差し込み口: 既定値は無効（ユニット未作成）。
+// AdSense差し込み口: 既定値はユニット「rabuka-top」（ラブカと共用）。
 // 環境変数 ADSENSE_CODE（head内）/ ADSENSE_SLOT_HTML（main冒頭）で
 // 上書き可能。"none" を指定すると無効化できる。
+const DEFAULT_ADSENSE_CODE =
+  `<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-9549524315892885" crossorigin="anonymous"></script>`;
+const DEFAULT_ADSENSE_SLOT_HTML =
+  `<!-- rabuka-top -->\n<ins class="adsbygoogle" style="display:block" data-ad-client="ca-pub-9549524315892885" data-ad-slot="9533069498" data-ad-format="auto" data-full-width-responsive="true"></ins>\n<script>(adsbygoogle = window.adsbygoogle || []).push({});</script>`;
 function adsenseEnv(name, fallback) {
   const v = process.env[name];
   if (v === "none") return "";
   return v || fallback;
 }
-const ADSENSE_CODE = adsenseEnv("ADSENSE_CODE", "");
-const ADSENSE_SLOT_HTML = adsenseEnv("ADSENSE_SLOT_HTML", "");
+const ADSENSE_CODE = adsenseEnv("ADSENSE_CODE", DEFAULT_ADSENSE_CODE);
+const ADSENSE_SLOT_HTML =
+  adsenseEnv("ADSENSE_SLOT_HTML", DEFAULT_ADSENSE_SLOT_HTML);
+
+// 広告枠3枠化（2026-12-11 社長指示）: main冒頭に加え、コンテンツ中盤と
+// ページ下部にも同じユニットを置く。追従型は使わない（ページ内固定枠のみ）。
+function adSlotDiv(pos) {
+  if (!ADSENSE_SLOT_HTML) return "";
+  const html = ADSENSE_SLOT_HTML.replace(/<!--[^>]*-->/, `<!-- observatory-${pos} -->`);
+  return `<div class="ad-slot ad-slot-${pos}">${html}</div>\n`;
+}
+function bodyWithMidAd(body) {
+  if (!ADSENSE_SLOT_HTML) return body;
+  const idx = [...body.matchAll(/<h2[\s>]/g)].map((m) => m.index);
+  if (idx.length < 2) return body;
+  const target = body.length * 0.45;
+  let pick = idx[1];
+  for (const i of idx.slice(1)) {
+    if (Math.abs(i - target) < Math.abs(pick - target)) pick = i;
+  }
+  return body.slice(0, pick) + adSlotDiv("mid") + body.slice(pick);
+}
+
 
 const SERIES_ORDER = [];
 const RARITY_ORDER = ["SSP", "SEP", "SP", "SP(S)", "UR", "UR(S)", "SL",
@@ -139,6 +165,24 @@ function changePct(hist, days) {
   if (hist[0].date > addDays(today, -days)) return null; // 観測期間不足
   return (cur - past) / past * 100;
 }
+
+// トレンド補充専用の変動率（2026-12-10 PDCA）: changePct は観測期間が
+// days に満たないと常に null を返すため、週間補充（chg7）は観測開始から
+// 7日間一度も効かず、その間は価格変化の記録があってもトレンド欄が
+// 「記録され次第表示」のプレースホルダに戻り続けた（社長指摘）。
+// 期間不足のときだけ、最初の記録価格（観測開始時点）を基準にした
+// 変動率で補う。通常の chg7（カードページの7日変動バッジ等）は
+// 従来どおり changePct のまま変えない。
+function changePctFill(hist, days) {
+  if (!hist.length) return null;
+  if (hist[0].date <= addDays(today, -days)) return changePct(hist, days);
+  const cur = latest(hist).price;
+  if (cur == null) return null; // 現在価格なし（売り切れ等）
+  const first = hist.find((h) => h.price != null);
+  if (!first || !first.price) return null;
+  if (first.date >= latest(hist).date) return null; // 比較できる2時点が無い
+  return (cur - first.price) / first.price * 100;
+}
 function weightedAvg(hist) {
   if (!hist.length) return null;
   let sum = 0, days = 0;
@@ -193,6 +237,136 @@ function judge(card) {
     reason: `史上最安${yen(min)}との距離は+${dist.toFixed(1)}%です。` };
 }
 
+// 市況解説文（2026-12-11 社長承認）: 価格データからテンプレートで
+// 自動生成する。文章量を増やして自動広告のページ内ディスプレイを
+// 差し込まれやすくし、検索インデックスの材料も増やすのが目的。
+// 実データがある項目だけで文を組み立て、無い項目の文は出さない。
+// 派生数値（増減率・差額・比率）はここで機械的に計算する。
+// 表示価格との一致のため、販売価格は表示と同じ c.sellClabo
+// （latestPriced＝直近の在庫あり価格）、買取は表示と同じ c.buyPb
+// （PRICE BASE「買取目安」）、フリマは表示統計と同じ c.fstat を使う。
+function marketCommentary(c) {
+  const sents = [];
+  const rarity = c.rarity && c.rarity !== "-" && c.rarity !== "—"
+    ? c.rarity : null;
+  if (c.series_name && rarity) {
+    sents.push(`${esc(c.name)}（${esc(c.card_code)}）は${esc(c.series_name)}収録、レアリティ${esc(rarity)}のカードです。`);
+  } else if (c.series_name) {
+    sents.push(`${esc(c.name)}（${esc(c.card_code)}）は${esc(c.series_name)}収録のカードです。`);
+  } else if (rarity) {
+    sents.push(`${esc(c.name)}（${esc(c.card_code)}）はレアリティ${esc(rarity)}のカードです。`);
+  }
+  const sellDisp = c.sellClabo?.price ?? null;
+  if (sellDisp != null) {
+    if (c.claboNow?.price != null) {
+      sents.push(`販売価格は${c.sellClabo.date}記録で${yen(sellDisp)}です。`);
+    } else {
+      sents.push(`在庫があった${c.sellClabo.date}時点の販売価格は${yen(sellDisp)}で、現在は在庫がありません。`);
+    }
+  }
+  // 価格推移（販売価格の記録が2時点以上ある場合のみ）
+  const priced = c.hist.clabo.filter((h) => h.price != null);
+  if (priced.length >= 2) {
+    const cur = priced[priced.length - 1];
+    let past = null, period = "";
+    for (const days of [30, 7]) {
+      const target = addDays(cur.date, -days);
+      if (c.hist.clabo[0].date <= target) {
+        const v = valueAt(c.hist.clabo, target);
+        if (v != null && v > 0) { past = v; period = `直近${days}日`; break; }
+      }
+    }
+    if (past == null && priced[0].date < cur.date && priced[0].price > 0) {
+      past = priced[0].price;
+      period = `観測開始（${priced[0].date}）から現在まで`;
+    }
+    if (past != null) {
+      const pct = (cur.price - past) / past * 100;
+      const pctAbs = Math.abs(pct).toFixed(1);
+      if (pct >= 5) {
+        sents.push(`${period}では${yen(past)}から${yen(cur.price)}へ約${pctAbs}%上昇しており、相場は強含みです。`);
+      } else if (pct > 0.5) {
+        sents.push(`${period}では${yen(past)}から${yen(cur.price)}へ約${pctAbs}%の小幅な上昇となっています。`);
+      } else if (pct <= -5) {
+        sents.push(`${period}では${yen(past)}から${yen(cur.price)}へ約${pctAbs}%下落しており、相場は弱含みです。`);
+      } else if (pct < -0.5) {
+        sents.push(`${period}では${yen(past)}から${yen(cur.price)}へ約${pctAbs}%の小幅な下落となっています。`);
+      } else {
+        sents.push(`${period}の価格は${yen(past)}から${yen(cur.price)}で、大きな変動はなく横ばいです。`);
+      }
+    }
+  }
+  // 買取との比較（販売価格が無いカードは買取目安だけを述べる）
+  if (sellDisp == null && c.buyPb?.price != null) {
+    sents.push(`買取目安は${c.buyPb.date}記録で${yen(c.buyPb.price)}です。`);
+  }
+  if (sellDisp != null && c.buyPb?.price != null) {
+    const buy = c.buyPb.price;
+    if (buy < sellDisp) {
+      const ratio = Math.round(buy / sellDisp * 100);
+      sents.push(`買取目安は${yen(buy)}で、販売価格との差は${yen(sellDisp - buy)}（買取目安は販売価格の約${ratio}%）です。`);
+    } else if (buy > sellDisp) {
+      sents.push(`買取目安は${yen(buy)}で、販売価格を上回っています。`);
+    } else {
+      sents.push(`買取目安は${yen(buy)}で、販売価格と同額です。`);
+    }
+  }
+  // フリマ相場（枠が余る場合のみ）
+  if (sents.length < 4 && c.fstat && c.fstat.count > 0 && c.fstat.median != null) {
+    sents.push(`Yahoo!フリマでは出品${c.fstat.count}件、出品価格の中央値は${yen(c.fstat.median)}です。`);
+  }
+  if (sents.length < 2) return "";
+  return `<h2>市況解説</h2>\n<p>${sents.slice(0, 4).join("")}</p>\n`;
+}
+
+// 価格判定（2026-12-12 社長指示）: 店頭・フリマで見かけた価格を
+// 入力すると、記録と比べて割高・割安を判定する。クライアント側JS
+// （app.js）完結で、比較に使う実データだけを生成時に data 属性へ
+// 埋め込む。データが無い項目は属性ごと出さず、比較できる記録が
+// 一つも無いカードでは判定欄自体を出さない。
+// 過去30日平均は販売価格の日数加重平均（記録の無い日は前回記録と
+// 同価格、価格なし期間は除く）。価格記録が1時点しか無い間は販売
+// 価格との重複になるため、2時点以上の記録がある場合のみ出す。
+function priceCheckHtml(c) {
+  const sell = c.sellClabo?.price ?? null;
+  const buy = c.buyPb?.price ?? null;
+  const furima = c.fstat && c.fstat.count > 0 ? c.fstat.median : null;
+  if (sell == null && buy == null && furima == null) return "";
+  const attrs = [];
+  if (sell != null) {
+    attrs.push(`data-sell="${sell}" data-sell-date="${c.sellClabo.date}"` +
+      ` data-sell-stock="${c.claboNow?.price != null ? 1 : 0}"`);
+    const priced = c.hist.clabo.filter((h) => h.price != null);
+    const min = Math.min(...priced.map((h) => h.price));
+    if (min < sell) attrs.push(`data-sell-min="${min}"`);
+    if (priced.length >= 2) {
+      let sum = 0, days = 0;
+      for (let i = 29; i >= 0; i--) {
+        const v = valueAt(c.hist.clabo, addDays(today, -i));
+        if (v != null) { sum += v; days++; }
+      }
+      if (days >= 2) {
+        attrs.push(`data-avg30="${Math.round(sum / days)}"` +
+          ` data-avg30-days="${days}"`);
+      }
+    }
+  }
+  if (buy != null) {
+    attrs.push(`data-buy="${buy}" data-buy-date="${c.buyPb.date}"`);
+  }
+  if (furima != null) {
+    attrs.push(`data-furima="${furima}" data-furima-count="${c.fstat.count}"` +
+      ` data-furima-date="${c.fstat.date}"`);
+  }
+  return `<h2>この価格は割高？割安？</h2>
+<div class="panel price-check" data-price-check ${attrs.join(" ")}>
+<p class="muted small" style="margin-top:0">店頭やフリマで見かけた価格を入力すると、当サイトの記録と比べて割高・割安を判定します。</p>
+<div class="price-check-form"><label>見かけた価格 <input type="number" inputmode="numeric" min="1" step="1" placeholder="例：1000" data-price-check-input aria-label="見かけた価格（円）"> 円</label><button class="btn" type="button" data-price-check-btn>判定する</button></div>
+<div class="price-check-result" data-price-check-result aria-live="polite"></div>
+</div>
+`;
+}
+
 for (const c of byCode.values()) {
   c.furima = latest(c.hist.furima);
   c.claboNow = latest(c.hist.clabo);
@@ -203,12 +377,58 @@ for (const c of byCode.values()) {
   const bh = baseHist(c);
   c.chg1 = changePct(bh, 1);
   c.chg7 = changePct(bh, 7);
+  c.chg7f = changePctFill(bh, 7); // トレンド補充専用（期間不足時は開始時点比）
   c.chg30 = changePct(bh, 30);
   c.basePrice = c.sellClabo?.price ?? c.furima?.price ?? c.buyPb?.price ?? 0;
 }
+// ---------- 自前配信画像のフォールバック（2026-12-08） ----------
+// リポジトリに .b64 が無い自前配信カードは、そのまま生成すると
+// <img> が配信されない /assets/card-img/... を指して画像欠けに
+// なる。data/fallback_images.json（収集時の候補と同じ優先順＝
+// 公式サイト→PRICE BASE で実在確認済みの対応表、
+// scripts/build_fallback_map.py が生成）にURLがあるカードは
+// リモート画像で代替表示し、対応表にも無いカードは画像欠けの
+// ページを公開しないため公開対象から外す。.b64 が全件そろった
+// 状態では、この分岐は一切発動しない（従来動作と同一）。
+const FALLBACK_MAP = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(
+      path.join(BASE, "data", "fallback_images.json"), "utf8"));
+  } catch { return {}; }
+})();
+const selfhostExists = (u) => {
+  const rel = u.slice(1);
+  return fs.existsSync(path.join(BASE, rel)) ||
+    fs.existsSync(path.join(BASE, rel + ".b64"));
+};
+const fallbackApplied = [];
+const imageExcluded = [];
+for (const c of byCode.values()) {
+  const u = c.image_url;
+  if (u && u.startsWith("/assets/") && !selfhostExists(u)) {
+    const fb = FALLBACK_MAP[c.code];
+    if (fb) {
+      c.image_url = fb;
+      c.imageFallback = true;
+      fallbackApplied.push(c.code);
+    } else {
+      c.imageExcluded = true;
+      imageExcluded.push(c.code);
+    }
+  }
+}
+if (fallbackApplied.length) {
+  console.log(`[画像フォールバック] 自前配信ソース欠落 ${fallbackApplied.length} 件をリモート画像で代替表示`);
+}
+if (imageExcluded.length) {
+  console.log(`[画像フォールバック] 代替画像も無い ${imageExcluded.length} 件を公開対象から除外: ${imageExcluded.join(", ")}`);
+}
+
 // マスタ自体が買取表の和集合＝価格が付く範囲に絞られているため、
-// 収録カードは全種公開する（ラブカ式のレアリティ絞り込みはしない）
-const pubs = [...byCode.values()];
+// 収録カードは全種公開する（ラブカ式のレアリティ絞り込みはしない）。
+// ただし画像の自前配信ソースも代替URLも無いカードだけは公開から
+// 外す（上のフォールバック処理参照）。
+const pubs = [...byCode.values()].filter((c) => !c.imageExcluded);
 
 // ---------- 品質ガード（PDCA 2026-12-07、全観測所共通） ----------
 // 社長指摘の欠陥の再発防止:
@@ -220,7 +440,16 @@ const pubs = [...byCode.values()];
 //     → センチネル価格と「販売 < 買取」の異常を検出して警告する。
 // 警告はビルドログと GitHub Actions の実行サマリーに残し、再発を
 // 社長の目視でなく当日中に気づけるようにする。
+// プレースホルダ画像（PRICE BASE の coming-soon.jpg 等）は「画像
+// あり」と扱わない（PDCA 2026-12-09、アイカツ観測所からの横展開）。
+// プレースホルダURLは HTTP 200 で返るため、URL の有無だけでは
+// 誤判定する。主対応は実画像の用意であり、ここの除外は最後の
+// 安全弁としてのみ働く。
+const PLACEHOLDER_IMG_RE = /coming[-_]?soon|no[-_]?image|placeholder/i;
 for (const c of pubs) {
+  if (c.image_url && PLACEHOLDER_IMG_RE.test(c.image_url)) {
+    c.image_url = null;
+  }
   c.hasImage = !!(c.image_url && String(c.image_url).trim());
 }
 const imagelessPubs = pubs.filter((c) => !c.hasImage);
@@ -300,18 +529,18 @@ if (imagelessPubs.length || severeHits.length || inversionHits.length || dupHits
 // のにソース（.b64）がリポジトリに無い画像は、生成物に含まれず
 // 永遠に配信されない（ホロカ box-375298 のソース欠落で判明）。
 // 参照されているのに実在しないものをビルド時に警告する。
+// 2026-12-08: フォールバック処理（リモート代替／公開除外）を
+// 通した後の状態で判定する。代替・除外で処理済みのカードは
+// 「ソース欠落」には数えず、内訳として別行で出す。
 const missingAssets = [];
-for (const row of cards) {
-  const u = row.image_url;
-  if (u && u.startsWith("/assets/")) {
-    const rel = u.slice(1);
-    if (!fs.existsSync(path.join(BASE, rel)) &&
-        !fs.existsSync(path.join(BASE, rel + ".b64"))) {
-      missingAssets.push(`${row.code}: ${u}`);
-    }
+for (const c of byCode.values()) {
+  const u = c.image_url;
+  if (u && u.startsWith("/assets/") && !selfhostExists(u)) {
+    missingAssets.push(`${c.code}: ${u}`);
   }
 }
-console.log(`[品質ガード] 自前配信画像のソース欠落: ${missingAssets.length} 件`);
+console.log(`[品質ガード] 自前配信画像のソース欠落: ${missingAssets.length} 件` +
+  `（リモート代替 ${fallbackApplied.length} 件／公開除外 ${imageExcluded.length} 件は処理済み）`);
 if (missingAssets.length) {
   const l = `自前配信画像のソース欠落 ${missingAssets.length} 件: ` +
     missingAssets.join(", ");
@@ -384,7 +613,10 @@ function buildIndex(members) {
   });
   return series;
 }
-const indexMembers = [...byCode.values()]
+// 構成銘柄は公開カード（pubs）から選ぶ。画像欠落で公開除外した
+// カードを指数ページに載せると、存在しないカードページへの
+// リンク切れになるため（フォールバック処理参照）。
+const indexMembers = [...pubs]
   .map((c) => { const h = baseHist(c); return { card: c, hist: h,
                  basePrice: valueAt(h, firstDate) }; })
   .filter((m) => m.basePrice != null)
@@ -397,15 +629,18 @@ const indexPrev = indexSeries.length > 1
 
 // ---------- レイアウト ----------
 const CSS = `
-*{box-sizing:border-box}
+.ad-slot{margin:18px 0;text-align:center;overflow:hidden;max-width:100%}\n.ad-slot ins.adsbygoogle{max-width:100%}\n*{box-sizing:border-box}
 body{margin:0;font-family:"Hiragino Kaku Gothic ProN","Hiragino Sans",Meiryo,sans-serif;color:#26221c;background:#fdf7f4;line-height:1.65}
 a{color:#be185d;text-decoration:none}
 a:hover{text-decoration:underline}
-header{background:#fff;border-bottom:1px solid #f5e0e8;position:sticky;top:0;z-index:50}
+header{background:#fff;border-bottom:1px solid #f5e0e8}
 .header-inner{max-width:1080px;margin:0 auto;padding:10px 16px;display:flex;align-items:center;gap:18px;flex-wrap:wrap}
 .site-title{font-size:19px;font-weight:800;color:#26221c;white-space:nowrap}
 .site-title a{color:#26221c}
 .site-title .accent{color:#db2777}
+.hero{max-width:1600px;margin:0 auto;line-height:0}
+.hero img{width:100%;height:auto;display:block}
+.site-title{display:none}
 nav.main{display:flex;gap:4px;flex-wrap:wrap}
 nav.main a{color:#44403c;font-size:14px;font-weight:600;padding:6px 12px;border-radius:999px}
 nav.main a:hover{background:#fdf2f8;text-decoration:none}
@@ -413,13 +648,14 @@ nav.main a.active{background:#ec4899;color:#fff}
 nav.main .nav-sep{flex-basis:100%;border-top:1px solid #f5e0e8;margin:6px 0 2px}
 nav.main .nav-subhead{flex-basis:100%;font-size:11px;font-weight:700;color:#a8a29e;letter-spacing:.1em;padding:2px 12px 0}
 nav.main a.nav-text{border-radius:10px}
+.menu-btn{display:none;margin-left:auto;background:#fff;border:1px solid #f5e0e8;border-radius:10px;color:#44403c;font-size:18px;line-height:1;padding:8px 13px;cursor:pointer;font-family:inherit}
 main{max-width:1080px;margin:0 auto;padding:20px 16px 48px}
 h1{font-size:24px;margin:6px 0 12px;line-height:1.4}
 h2{font-size:18px;margin:30px 0 12px;display:flex;align-items:center;gap:8px}
 h2::before{content:"";width:5px;height:20px;background:#ec4899;border-radius:3px}
-.hero{background:linear-gradient(135deg,#fdf2f8,#fff7ed);border:1px solid #fbcfe8;border-radius:16px;padding:26px 24px;margin-bottom:8px}
-.hero h1{font-size:28px;margin:0 0 8px}
-.hero p{margin:0;color:#57534e;max-width:720px}
+.hero-panel{background:linear-gradient(135deg,#fdf2f8,#fff7ed);border:1px solid #fbcfe8;border-radius:16px;padding:26px 24px;margin-bottom:8px}
+.hero-panel h1{font-size:28px;margin:0 0 8px}
+.hero-panel p{margin:0;color:#57534e;max-width:720px}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:20px}
 .stat{background:#fff;border:1px solid #f9e2ee;border-radius:12px;padding:12px 16px}
 .stat .num{font-size:24px;font-weight:800;color:#be185d;line-height:1.2}
@@ -467,6 +703,7 @@ span.card-photo.ph{height:268px;font-size:12px;vertical-align:top}
 .rank-badge.r2{background:#d6d3d1;color:#44403c}
 .rank-badge.r3{background:#f9a8d4;color:#831843}
 table{border-collapse:collapse;width:100%;background:#fff;font-size:14px;border-radius:12px;overflow:hidden}
+@media(max-width:720px){table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}} /* 2026-12-10 文字バグ点検: スマホ幅で表が画面外へはみ出し文字が切れるのを防ぐ */
 th,td{border-bottom:1px solid #f9e2ee;padding:8px 10px;text-align:left;vertical-align:middle}
 th{background:#fdf2f8;font-size:12px;color:#78716c}
 .muted{color:#78716c;font-size:13px}
@@ -480,6 +717,13 @@ th{background:#fdf2f8;font-size:12px;color:#78716c}
 .btn.ghost{background:#fff;color:#be185d;border:1px solid #ec4899}
 .btn.mylist-on{background:#be185d;color:#fff}
 .big-price{font-size:30px;font-weight:800;line-height:1.2}
+.price-check-form{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.price-check-form input{width:160px;max-width:52vw;padding:9px 12px;font-size:16px;border:1px solid #ecd3de;border-radius:10px;background:#fff}
+.price-check-result{margin-top:14px}
+.price-check-result:empty{display:none}
+.price-check-verdict{font-size:16px;font-weight:700;margin:0 0 8px}
+.pc-row{display:flex;justify-content:space-between;gap:12px;align-items:baseline;margin-top:7px;font-size:13px;color:#57534e}
+.pc-row b{color:#26221c;text-align:right}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
 footer{background:#fff;border-top:1px solid #f5e0e8;padding:20px 16px 84px;font-size:12px;color:#78716c}
 footer .inner{max-width:1080px;margin:0 auto}
@@ -490,8 +734,12 @@ footer nav{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:10px;font-size:13p
 .legend .sw{display:inline-block;width:14px;height:4px;border-radius:2px;vertical-align:middle;margin-right:5px}
 @media(max-width:720px){
   .site-title{font-size:16px}
-  .hero h1{font-size:22px}
+  .hero-panel h1{font-size:22px}
   nav.main{display:none}
+  .menu-btn{display:inline-block}
+  nav.main.open{display:flex;flex-basis:100%;flex-direction:column;align-items:stretch;gap:2px;padding-top:8px}
+  nav.main.open .nav-sep,nav.main.open .nav-subhead{flex-basis:auto}
+  nav.main.open a{border-radius:10px;padding:9px 12px}
   footer{padding-bottom:96px}
   .bottom-nav{display:flex;position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid #f5e0e8;z-index:60;padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
   .bottom-nav a{flex:1;text-align:center;font-size:11px;font-weight:700;color:#78716c;padding:6px 2px;border-radius:8px}
@@ -526,6 +774,99 @@ const APP_JS = `
       window.ShadobaMylist.toggle(btn.getAttribute('data-mylist'));
       paint(btn);
     });
+  });
+})();
+// 価格判定（カードページ）: 入力価格を生成時に埋め込んだ記録
+// （販売価格・過去30日平均・記録上の最安・買取目安・フリマ中央値）
+// と比べ、実データがある項目だけで判定を表示する。
+(function(){
+  function yen(n){ return '¥' + Math.round(n).toLocaleString('ja-JP'); }
+  function signedYen(n){ return (n > 0 ? '+' : n < 0 ? '−' : '±') + yen(Math.abs(n)); }
+  function pct(input, ref){ return (input - ref) / ref * 100; }
+  function signedPct(p){ return (p > 0 ? '+' : p < 0 ? '−' : '±') + Math.abs(p).toFixed(1) + '%'; }
+  function dateOf(s){ return /^\\d{4}-\\d{2}-\\d{2}$/.test(s || '') ? s : ''; }
+  function row(label, input, ref){
+    return '<div class="pc-row"><span>' + label + ' ' + yen(ref) + '</span><b>' +
+      signedPct(pct(input, ref)) + '（' + signedYen(input - ref) + '）</b></div>';
+  }
+  document.querySelectorAll('[data-price-check]').forEach(function(box){
+    var input = box.querySelector('[data-price-check-input]');
+    var btn = box.querySelector('[data-price-check-btn]');
+    var out = box.querySelector('[data-price-check-result]');
+    if (!input || !btn || !out) return;
+    var num = function(name){
+      var v = parseFloat(box.getAttribute(name));
+      return isFinite(v) && v > 0 ? v : null;
+    };
+    var sell = num('data-sell'), buy = num('data-buy'),
+        furima = num('data-furima'), avg30 = num('data-avg30'),
+        sellMin = num('data-sell-min');
+    function judge(){
+      var price = Math.floor(Number(String(input.value).replace(/[,，\\s]/g, '')));
+      if (!isFinite(price) || price < 1) {
+        out.innerHTML = '<p class="muted small" style="margin:0">1円以上の価格を入力してください。</p>';
+        return;
+      }
+      var rows = [], verdict, cls, note = '';
+      var primary = sell != null ? sell : furima;
+      if (primary != null) {
+        var p = pct(price, primary);
+        if (p <= -20) { verdict = 'かなり割安'; cls = 'buy'; }
+        else if (p <= -5) { verdict = '割安'; cls = 'buy'; }
+        else if (p < 5) { verdict = '相場並み'; cls = 'fair'; }
+        else if (p <= 20) { verdict = 'やや割高'; cls = 'wait'; }
+        else { verdict = '割高'; cls = 'high'; }
+        var srcLabel = sell != null
+          ? '販売価格（カードラボ、' + dateOf(box.getAttribute('data-sell-date')) + '記録）'
+          : 'フリマ相場の中央値（' + dateOf(box.getAttribute('data-furima-date')) + '記録）';
+        note = '入力価格 ' + yen(price) + ' は' + srcLabel + ' ' + yen(primary) +
+          ' より ' + signedPct(p) + ' です。';
+        if (sell != null && box.getAttribute('data-sell-stock') !== '1') {
+          note += '現在は在庫がないため、直近に在庫があった時点の価格との比較です。';
+        }
+      } else if (buy != null && price <= buy) {
+        verdict = '割安'; cls = 'buy';
+        note = '入力価格 ' + yen(price) + ' は買取目安（PRICE BASE、' +
+          dateOf(box.getAttribute('data-buy-date')) + '記録） ' + yen(buy) + ' 以下です。';
+      } else {
+        verdict = '判定保留'; cls = '';
+        note = '販売価格の記録が無く、買取目安だけでは割高とは判定できません。買取目安との距離だけを表示します。';
+      }
+      if (sell != null) rows.push(row('販売価格（カードラボ）', price, sell));
+      if (avg30 != null) {
+        var days = box.getAttribute('data-avg30-days');
+        rows.push(row('過去30日平均（販売価格・記録' + days + '日分）', price, avg30));
+      }
+      if (sellMin != null) rows.push(row('記録上の最安（販売価格）', price, sellMin));
+      if (furima != null && sell != null) {
+        rows.push(row('フリマ相場の中央値（出品' +
+          box.getAttribute('data-furima-count') + '件）', price, furima));
+      }
+      if (buy != null) {
+        rows.push(row('買取目安（PRICE BASE）', price, buy) +
+          (price < buy
+            ? '<p class="muted small" style="margin:4px 0 0">買取目安を下回っています。</p>' : ''));
+      }
+      out.innerHTML = '<p class="price-check-verdict"><span class="badge ' + cls +
+        '" style="font-size:15px;padding:3px 14px">' + verdict + '</span></p>' +
+        '<p class="small" style="margin:0">' + note + '</p>' + rows.join('');
+    }
+    btn.addEventListener('click', judge);
+    input.addEventListener('keydown', function(e){
+      if (e.key === 'Enter') { e.preventDefault(); judge(); }
+    });
+  });
+})();
+// モバイル用メニュー開閉（720px以下でのみボタンが表示される）
+(function(){
+  var btn = document.getElementById('menu-btn');
+  var nav = document.getElementById('main-nav');
+  if (!btn || !nav) return;
+  btn.addEventListener('click', function(){
+    var open = nav.classList.toggle('open');
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    btn.setAttribute('aria-label', open ? 'メニューを閉じる' : 'メニューを開く');
+    btn.textContent = open ? '✕' : '☰';
   });
 })();
 `;
@@ -614,13 +955,14 @@ function layout({ title, desc, path: p, body, active = "",
 <meta name="theme-color" content="#ec4899">
 ${extraHead}${ADSENSE_CODE ? ADSENSE_CODE + "\n" : ""}</head>
 <body>
-<header><div class="header-inner">
+<header><div class="hero"><a href="/"><img src="/assets/header.webp" alt="${SITE}"></a></div><div class="header-inner">
 <div class="site-title"><a href="/">シャドバ<span class="accent">買取＆相場</span>観測所</a></div>
-<nav class="main">${nav.main}</nav>
+<button class="menu-btn" id="menu-btn" type="button" aria-label="メニューを開く" aria-expanded="false" aria-controls="main-nav">☰</button>
+<nav class="main" id="main-nav">${nav.main}</nav>
 </div></header>
 <main>
-${ADSENSE_SLOT_HTML ? `<div class="ad-slot">${ADSENSE_SLOT_HTML}</div>\n` : ""}${body}
-</main>
+${adSlotDiv("top")}${bodyWithMidAd(body)}
+${adSlotDiv("bottom")}</main>
 <footer><div class="inner">
 </div></footer>
 <nav class="bottom-nav">${nav.bottom}</nav>
@@ -686,14 +1028,23 @@ function judgeBadge(j, extra = "") {
   return j.key === "none" ? ""
     : `<span class="badge ${j.key}"${extra}>${esc(j.label)}</span>`;
 }
+// 品質ガード（PDCA 2026-12-13、全観測所共通）: 変動率バッジは
+// カード行に表示する価格（表示価格）の横に出る。表示価格が無い
+// （「—」）のに、別系列（買取等）の変動率だけが出ると「価格が
+// 無いのに高騰」表示になる（アイカツ E1-79 社長指摘。原因は
+// baseHist のフォールバック系列で chg を計算し、表示価格の有無を
+// 選定・描画のどちらでも見ていなかったこと）。
+// 対策は二重: (1) トレンド選定は表示価格があるカードだけ、
+// (2) バッジ描画も表示価格が無ければ出さない。
+function hasDispPrice(c) { return c.furima?.price > 0 && !(c.fstat && c.fstat.count === 0); }
 function cardHtml(c, rank = null, thumbCls = "thumb", trend = null) {
   const bh = baseHist(c);
   // トレンド欄から呼ばれた場合のバッジ: 選定に使った期間（前日比 or
   // 週間比）の変動率を表示し、週間比のカードには「週間」タグを付ける。
   // 通常表示は従来どおり前日比（chg1）。
-  const trendBadge = trend
+  const trendBadge = !hasDispPrice(c) ? "" : trend
     ? chgBadge(trend.pct) + (trend.weekly ? ` <span class="ptag">週間</span>` : "")
-    : chgBadge(c.chg1);
+    : (hasDispPrice(c) ? chgBadge(c.chg1) : "");
   const sellRow = `<div class="price-row"><span>販売価格（カードラボ）</span><b>${c.sellClabo ? yen(c.sellClabo.price) : "—"}</b></div>`;
   const buyRow = `<div class="price-row"><span>買取目安（PRICE BASE）</span><b>${c.buyPb ? yen(c.buyPb.price) : "—"}</b></div>`;
   return `<div class="card">
@@ -812,7 +1163,7 @@ const bySellDesc = [...pubs].sort((a, b) =>
   (b.sellClabo?.price ?? 0) - (a.sellClabo?.price ?? 0));
 const byBuyPbDesc = [...pubs].sort((a, b) =>
   (b.buyPb?.price ?? 0) - (a.buyPb?.price ?? 0));
-const movers = pubs.filter((c) => c.hasImage && c.chg1 != null && Math.abs(c.chg1) > 0.05);
+const movers = pubs.filter((c) => c.hasImage && hasDispPrice(c) && c.chg1 != null && Math.abs(c.chg1) > 0.05);
 // 高騰/下落は符号で分けてから並べる。混在プールの両端を切ると、片方向の
 // 該当が8件未満（0件の日は特に）の日に反対向きのカードが混入する
 // （2026-12-08 ラブカで社長発見：下落トレンド1位に +20.0% の上昇カード）。
@@ -834,22 +1185,47 @@ function trendPicks(sign) {
   if (picks.length < TREND_MAX) {
     const used = new Set(picks.map((p) => p.c.code));
     const fill = pubs.filter((c) =>
-      c.hasImage && !used.has(c.code) && inSign(c.chg7))
-      .sort((a, b) => Math.abs(b.chg7) - Math.abs(a.chg7));
+      c.hasImage && hasDispPrice(c) && !used.has(c.code) && inSign(c.chg7f))
+      .sort((a, b) => Math.abs(b.chg7f) - Math.abs(a.chg7f));
     for (const c of fill) {
       if (picks.length >= TREND_MAX) break;
-      picks.push({ c, pct: c.chg7, weekly: true });
+      picks.push({ c, pct: c.chg7f, weekly: true });
     }
   }
   return picks;
 }
 const risers = trendPicks(1);
 const fallers = trendPicks(-1);
+// 再発防止ガード: 表示価格の無いカードがトレンドに混入したら警告
+// （hasDispPrice フィルタが外れた場合に当日気づくため）。
+for (const p of [...risers, ...fallers]) {
+  if (!hasDispPrice(p.c)) {
+    console.warn(`⚠⚠⚠ [品質ガード] 表示価格なしカードがトレンドに混入: ${p.c.code} ${p.c.name}`);
+  }
+}
 // 空欄パネルの出し分け: 前日比・週間比のどちらかで変動が記録されて
 // いれば「ありませんでした」、どちらの変動も無い観測初期だけ案内文。
 const anyTrendMove = pubs.some((c) => c.hasImage &&
   ((c.chg1 != null && Math.abs(c.chg1) > 0.05) ||
-   (c.chg7 != null && Math.abs(c.chg7) > 0.05)));
+   (c.chg7f != null && Math.abs(c.chg7f) > 0.05)));
+// 価格変化が一度でも記録されたか（プレースホルダ文の出し分け用）。
+// 変化の記録があるのに「記録され次第表示します」と出すのは誤り
+// （2026-12-10 社長指摘）。anyTrendMove が false でも、記録自体は
+// 存在するケース（変動が相殺されて現在値が開始時点と同水準等）を
+// 拾うため、履歴そのものを見る。
+const anyRecordedChange = pubs.some((c) => {
+  const prices = baseHist(c).filter((h) => h.price != null)
+    .map((h) => h.price);
+  return prices.length > 1 &&
+    Math.min(...prices) !== Math.max(...prices);
+});
+// 再発防止ガード: 履歴が2日以上あり価格変化の記録も存在するのに、
+// トレンドが両方向とも空なら生成ロジック側の異常として警告する。
+if (recordDays >= 2 && anyRecordedChange &&
+    risers.length === 0 && fallers.length === 0) {
+  console.warn("⚠⚠⚠ [品質ガード] 価格変化の記録があるのに高騰・下落トレンドが両方とも空です（トレンド生成ロジックの異常の可能性）");
+}
+
 const newest = [...pubs].filter((c) => c.hasImage).sort((a, b) =>
   b.first_seen.localeCompare(a.first_seen) ||
   (b.basePrice ?? 0) - (a.basePrice ?? 0)).slice(0, 8);
@@ -868,9 +1244,10 @@ const SISTER_SITES = [
   { key: "aikatsu", name: "アイカツカード買取＆相場観測所", url: "https://aikatsu.kurousagi-investor.com/", desc: "アイカツカードのフリマ相場・買取価格を毎日記録" },
   { key: "shadoba", name: "シャドバ買取＆相場観測所", url: "https://shadoba.kurousagi-investor.com/", desc: "シャドウバースエボルヴ（シャドバ）の販売価格・買取目安を毎日記録" },
   { key: "aipri", name: "アイプリカード買取＆相場観測所", url: "https://aipri.kurousagi-investor.com/", desc: "アイプリカードの買取価格・フリマ相場を毎日記録" },
-  { key: "galaxy", name: "Galaxy買取＆販売価格観測所", url: "https://galaxy.kurousagi-investor.com/", desc: "Galaxyスマートフォンの買取価格・販売価格を毎日記録" },
+  { key: "motorola", name: "モトローラ買取＆販売価格観測所", url: "https://motorola.kurousagi-investor.com/", desc: "モトローラ製スマートフォンの買取価格・販売価格を毎日記録" },
+  { key: "gundam", name: "ガンダムカード買取＆販売価格観測所", url: "https://gundam.kurousagi-investor.com/", desc: "ガンダムカードゲーム（GCG）の買取価格・販売価格・フリマ相場を毎日記録" },
+  { key: "pixel", name: "Google Pixel買取＆販売価格観測所", url: "https://pixel.kurousagi-investor.com/", desc: "Google Pixelスマートフォンの買取価格・販売価格を毎日記録" },
   { key: "xperia", name: "Xperia買取＆販売価格観測所", url: "https://xperia.kurousagi-investor.com/", desc: "Xperiaスマートフォンの買取価格・販売価格を毎日記録" },
-  { key: "digimon", name: "デジモンカード買取＆販売価格観測所", url: "https://digimon.kurousagi-investor.com/", desc: "デジモンカードゲームの買取価格・販売価格を毎日記録" },
   { key: "honke", name: "黒うさぎの秘密のアトリエ", url: "https://kurousagi-investor.com/", desc: "運営者の本家ブログ。資産運用とセミリタイアの記録" },
   { key: "poikatsu", name: "ポイ活ラボ", url: "https://poikatsu-lab.blog/", desc: "ポイ活のお得な紹介プログラムを横断比較するサイト" },
 ];
@@ -901,7 +1278,7 @@ const DATA_V = assetVer(CARDS_DATA_JS);
 
 page("index.html", "/", "",
   `シャドウバースエボルヴ（シャドバ）の販売価格・買取目安・フリマ相場を毎日記録。収録${pubs.length}種、価格指数・高騰下落ランキング・買い時判定。`,
-  `<div class="hero">
+  `<div class="hero-panel">
 <h1>シャドバの相場を、ひと目でチェック</h1>
 <p>Shadowverse EVOLVE（シャドウバースエボルヴ）のカードについて、カードラボの販売価格・PRICE BASEの買取目安・Yahoo!フリマの出品相場を毎日記録し、価格の推移・高騰下落トレンド・買い時をカード別に確認できます。記録は${firstDate}開始、現在${recordDays}日分です。</p>
 <div class="stats">
@@ -920,21 +1297,21 @@ page("index.html", "/", "",
 <h2>高騰トレンド（${risers.some((p) => p.weekly) ? "前日比＋週間" : "前日比"}）</h2>
 ${risers.length
     ? `<div class="cards">${risers.map((p, i) => cardHtml(p.c, i + 1, "thumb", p)).join("")}</div>`
-    : `<div class="panel muted">${anyTrendMove ? "前日比で価格が上昇したカードはありませんでした。" : `観測${recordDays}日目のため、変動ランキングは価格の変化が記録され次第表示します（高騰・下落は履歴2日目以降に有効化）。`}</div>`}
+    : `<div class="panel muted">${anyTrendMove || anyRecordedChange ? "前日比で価格が上昇したカードはありませんでした。" : `観測${recordDays}日目のため、変動ランキングは価格の変化が記録され次第表示します（高騰・下落は履歴2日目以降に有効化）。`}</div>`}
 
 <h2>下落トレンド（${fallers.some((p) => p.weekly) ? "前日比＋週間" : "前日比"}）</h2>
 ${fallers.length
     ? `<div class="cards">${fallers.map((p, i) => cardHtml(p.c, i + 1, "thumb", p)).join("")}</div>`
-    : `<div class="panel muted">${anyTrendMove ? "前日比で価格が下落したカードはありませんでした。" : `観測${recordDays}日目のため、変動ランキングは価格の変化が記録され次第表示します。`}</div>`}
+    : `<div class="panel muted">${anyTrendMove || anyRecordedChange ? "前日比で価格が下落したカードはありませんでした。" : `観測${recordDays}日目のため、変動ランキングは価格の変化が記録され次第表示します。`}</div>`}
 
 <h2>新着収録カード<a class="more-link" href="/all-card/">もっと見る</a></h2>
 <div class="hscroll hscroll-cards">${newest.map((c) => cardHtml(c)).join("")}</div>
 
-<h2>シリーズから探す</h2>
+<h2>シリーズから探す<a class="more-link" href="/series/">もっと見る</a></h2>
 <div class="hscroll hscroll-packs">${seriesList.map((p) =>
   `<div class="card"><div class="name"><a href="/series/${p.key}/">${esc(p.name)}</a></div><div class="muted">${p.members.length}種収録</div></div>`).join("")}</div>
 
-<h2>レアリティから探す</h2>
+<h2>レアリティから探す<a class="more-link" href="/rarity/">もっと見る</a></h2>
 <p>${rarityList.map(([r, ms]) =>
   `<a class="chip rarity" href="/rarity/${raritySlug(r)}/">${esc(r)}（${ms.length}）</a>`).join(" ")}</p>
 ${(RAKUTEN_GOODS.items || []).length ? `<h2>シャドバ関連商品</h2>
@@ -1000,7 +1377,7 @@ page("all-card/index.html", "/all-card/", "カード一覧",
       '<div class="name"><a href="'+c.url+'">'+c.name+'</a></div>' +
       '<div class="code">'+c.cardCode+'</div>' +
       '<span class="chip rarity">'+c.rarity+'</span><span class="chip">'+c.series+'</span></div></div>' +
-      '<div class="price-row"><span>フリマ相場</span><span><b>'+yen(c.furima)+'</b> '+chg(c.chg1)+'</span></div>' +
+      '<div class="price-row"><span>フリマ相場</span><span><b>'+yen(c.furima)+'</b> '+(c.furima==null?'':chg(c.chg1))+'</span></div>' +
       '<div class="price-row"><span>出品数</span><b>'+(c.count==null?'—':c.count+'件')+'</b></div>' +
       '<div class="price-row"><span>'+buyLabel(c)+'</span><b>'+yen(buyOf(c))+'</b></div>' +
       spark(c.hist) +
@@ -1145,7 +1522,7 @@ return '<div class="card"><div class="card-top">' + thumb(c) + '<div class="card
 '<div class="name"><a href="'+c.url+'">'+c.name+'</a></div>' +
 '<div class="code">'+c.cardCode+'</div>' +
 '<span class="chip rarity">'+c.rarity+'</span><span class="chip">'+c.series+'</span></div></div>' +
-'<div class="price-row"><span>フリマ相場</span><span><b>'+yen(c.furima)+'</b> '+chg(c.chg1)+'</span></div>' +
+'<div class="price-row"><span>フリマ相場</span><span><b>'+yen(c.furima)+'</b> '+(c.furima==null?'':chg(c.chg1))+'</span></div>' +
 '<div class="price-row"><span>'+buyLabel+'</span><b>'+yen(buy)+'</b></div>' +
 '<div style="margin-top:8px">'+(c.judgeKey==='none'?'':'<span class="badge '+c.judgeKey+'">'+c.judgeLabel+'</span> ') +
 '<button class="btn ghost" type="button" data-remove="'+code+'" style="padding:4px 12px;font-size:12px">外す</button></div></div>';
@@ -1164,6 +1541,96 @@ else render();
 })();
 </script>`,
 { active: "mylist"});
+
+// 関連カード内部リンク（2026-12-12 社長指示）: カード詳細ページから
+// 同じキャラクター名・同じカード名のカード、同じ型番系（パラレル等の
+// 仕様違い）、名前包含（例: グレイモン⊂メタルグレイモン）、同じ弾・
+// 同じレアリティのカードへ内部リンクを張り、クロールとインデックスを
+// 助ける。リンク先は公開カード（pubs）のみで、実在するページだけを指す。
+// 同弾・同レアリティ枠は型番順の近傍を選ぶことで、人気カードへの集中
+// ではなく全カードページへ被リンクが分散する形にする。
+let relatedIndex = null;
+function relatedCardsHtml(c) {
+  const coreName = (name) => String(name ?? "").normalize("NFKC")
+    .replace(/[（(][^）)]*[）)]/g, "").replace(/【[^】]*】/g, "")
+    .replace(/\s+/g, "").trim();
+  const PAREN_STOP = new Set(["サイン", "パラレル", "EX", "通常", "特典"]);
+  const parenName = (name) => {
+    const m = String(name ?? "").normalize("NFKC").match(/[（(]([^）)]+)[）)]/);
+    const v = m ? m[1].replace(/\s+/g, "") : "";
+    return PAREN_STOP.has(v) ? "" : v;
+  };
+  const setKey = (x) => x.pack_key ?? x.series ?? x.set_code ?? x.product ?? "";
+  const variantKey = (x) => x.base_code ?? x.card_code ?? "";
+  if (!relatedIndex) {
+    const byCore = new Map(), byParen = new Map(), byVariant = new Map(),
+      bySetRarity = new Map(), bySet = new Map(), coreSet = new Set();
+    const push = (map, key, x) => {
+      if (!key) return;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(x);
+    };
+    for (const x of pubs) {
+      x._core = coreName(x.name);
+      x._paren = parenName(x.name);
+      push(byCore, x._core, x);
+      push(byParen, x._paren, x);
+      push(byVariant, variantKey(x), x);
+      push(bySetRarity, `${setKey(x)}|${x.rarity ?? ""}`, x);
+      push(bySet, setKey(x), x);
+      if (x._core.length >= 3) coreSet.add(x._core);
+    }
+    const byCodeSort = (a, b) => String(a.code).localeCompare(String(b.code));
+    for (const map of [byCore, byParen, byVariant, bySetRarity, bySet])
+      for (const list of map.values()) list.sort(byCodeSort);
+    const contains = new Map();
+    const coreList = [...coreSet];
+    for (const core of coreList) {
+      const hits = coreList
+        .filter((o) => o !== core && (o.includes(core) || core.includes(o)))
+        .sort((a, b) => Math.abs(a.length - core.length) -
+          Math.abs(b.length - core.length));
+      if (hits.length) contains.set(core, hits.slice(0, 12));
+    }
+    relatedIndex = { byCore, byParen, byVariant, bySetRarity, bySet, contains };
+  }
+  const idx = relatedIndex;
+  const picked = [], seen = new Set([c.code]);
+  const takeNeighbors = (list, max) => {
+    if (!list || list.length < 2) return;
+    const pos = list.findIndex((x) => x.code === c.code);
+    const order = [];
+    if (pos < 0) order.push(...list);
+    else for (let d = 1; d < list.length; d++) {
+      order.push(list[(pos + d) % list.length]);
+      if (d < list.length - d)
+        order.push(list[(pos - d + list.length) % list.length]);
+    }
+    let added = 0;
+    for (const x of order) {
+      if (added >= max || picked.length >= 8) break;
+      if (seen.has(x.code)) continue;
+      seen.add(x.code);
+      picked.push(x);
+      added++;
+    }
+  };
+  takeNeighbors(idx.byVariant.get(variantKey(c)), 4);
+  takeNeighbors(idx.byCore.get(c._core), 6);
+  if (c._paren && c._paren.length >= 2)
+    takeNeighbors(idx.byParen.get(c._paren), 4);
+  for (const other of idx.contains.get(c._core) ?? []) {
+    if (picked.length >= 8) break;
+    takeNeighbors(idx.byCore.get(other), 2);
+  }
+  takeNeighbors(idx.bySetRarity.get(`${setKey(c)}|${c.rarity ?? ""}`), 8);
+  takeNeighbors(idx.bySet.get(setKey(c)), 8);
+  if (!picked.length) return "";
+  const sameName = c._core && (idx.byCore.get(c._core)?.length ?? 0) > 1;
+  const label = sameName ? `${esc(c._core)}の関連カード` : "関連カード";
+  return `<h2>${label}</h2>\n<div class="cards">${picked.map((x) =>
+    cardHtml(x)).join("")}</div>\n`;
+}
 
 // ---------- カード個別 ----------
 for (const c of pubs) {
@@ -1199,7 +1666,7 @@ ${j.key === "none" ? "" : `<div style="margin:8px 0">${judgeBadge(j, ' style="fo
 </div>
 <p class="muted small" style="margin-top:10px">フリマ相場はYahoo!フリマに出品中の価格（検索1ページ目、最大100件）の統計です。販売価格はカードラボのオンラインショップ表示価格で、在庫がない場合は直近に在庫があった時点の価格とその記録日を表示しています。買取目安はPRICE BASEの買取目安表の価格です。出典ごとに性質が異なるため単純比較はできません。</p>
 <p style="margin-top:14px"><button class="btn ghost" type="button" data-mylist="${esc(c.code)}">☆ ポートフォリオに追加</button></p>
-<h2>価格推移</h2>
+${priceCheckHtml(c)}${marketCommentary(c)}${relatedCardsHtml(c)}<h2>価格推移</h2>
 <div class="panel">${priceChart([
 { label: "販売価格（カードラボ）", color: "#059669", hist: c.hist.clabo },
 { label: "買取目安（PRICE BASE）", color: "#2563eb", hist: c.hist.pricebase },
@@ -1359,6 +1826,15 @@ page("pr/index.html", "/pr/", "PR表記",
 // アイコンは scripts/make_icon.py で生成する（v7・社長承認済みの最終版）。
 // リポジトリには base64 形式 (assets/icon/<name>.b64) で同梱し、
 // ここで元のファイル名に戻す。
+// ヘッダーバナー（やらおん式のキャラ絵ヘッダー、2026-12-09 社長指示）を
+// dist/assets/header.webp へ配置する。
+const HEADER_B64 = path.join(BASE, "assets", "header.webp.b64");
+if (fs.existsSync(HEADER_B64)) {
+  const dst = path.join(DIST, "assets");
+  fs.mkdirSync(dst, { recursive: true });
+  fs.writeFileSync(path.join(dst, "header.webp"),
+    Buffer.from(fs.readFileSync(HEADER_B64, "utf8").replace(/\s+/g, ""), "base64"));
+}
 const ICON_SRC = path.join(BASE, "assets", "icon");
 if (fs.existsSync(ICON_SRC)) {
   for (const fn of fs.readdirSync(ICON_SRC)) {
@@ -1383,7 +1859,24 @@ if (fs.existsSync(CARD_IMG_SRC)) {
         Buffer.from(b64.replace(/\s+/g, ""), "base64"));
     }
   }
+  // カード/BOX画像のブラウザキャッシュ再検証（2026-12-09）:
+  // Xserver のブラウザキャッシュ設定が画像に max-age=31536000（1年）を
+  // 付けるため、差し替えた画像が訪問者のブラウザに届かない事故が起きた
+  // （ホロカ hBP01-004-P）。画像URLは変えず（SEO配慮）、このディレクトリ
+  // だけ .htaccess で再検証ありに上書きする（Xserver 公式仕様で
+  // .htaccess の Cache-Control/Expires がパネル設定より優先される）。
+  // 未変更時は Last-Modified の再検証で 304 になり転送は安い。
+  fs.writeFileSync(path.join(dst, ".htaccess"),
+    "<IfModule mod_headers.c>\n" +
+    "  Header set Cache-Control \"no-cache\"\n" +
+    "</IfModule>\n" +
+    "<IfModule mod_expires.c>\n" +
+    "  ExpiresActive On\n" +
+    "  ExpiresDefault \"access plus 0 seconds\"\n" +
+    "</IfModule>\n");
 }
+// IndexNow キーファイルを dist ルートへ配置する（Bing系検索エンジンへの即時通知用）。
+writePage(`${INDEXNOW_KEY}.txt`, INDEXNOW_KEY);
 writePage("site.webmanifest", JSON.stringify({
   name: SITE,
   short_name: "シャドバ観測所",
@@ -1408,6 +1901,12 @@ writePage("404.html", layout({
 }));
 writePage("robots.txt",
   `User-agent: *\nAllow: /\nSitemap: ${ORIGIN}/sitemap.xml\n`);
+writePage("ads.txt",
+  "google.com, pub-9549524315892885, DIRECT, f08c47fec0942fa0\n");
+// 存在しないURLが500になる問題の修正（2026-12-11品質チェックで発見、全サイト共通）。
+// ルートに ErrorDocument が無いと Xserver 側で 500 になるため、生成した
+// 404.html を明示的に紐付ける。
+writePage(".htaccess", "ErrorDocument 404 /404.html\n");
 writePage("sitemap.xml",
   `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
   sitemapUrls.map((u) => `<url><loc>${ORIGIN}${u}</loc><lastmod>${today}</lastmod></url>`).join("\n") +
@@ -1453,6 +1952,22 @@ console.log(`generated: ${sitemapUrls.length} pages (cards=${pubs.length}, serie
       }
     }
   }
+  // ヒーロークラスガード（2026-12-10 文字重なりPDCA）: バナー専用
+  // .hero（line-height:0）をテキスト要素が流用すると文字行が潰れて
+  // 重なる。全ページで .hero はバナーの1件だけが正常（トップ限定の
+  // 検査では詳細ページの価格ボックス流用を見逃したため全ページ検査）。
+  let heroBad = 0;
+  for (const f of htmlFiles) {
+    const html = fs.readFileSync(f, "utf8");
+    const uses = (html.match(/class="hero"/g) || []).length;
+    if (uses > 1) { // 0件はリダイレクト専用ページ等で正常
+      heroBad++;
+      const l = `${path.relative(DIST, f)}: .hero 使用 ${uses} 件（バナーの1件が正常。テキストは .hero-panel 等の別クラスを使うこと）`;
+      console.log(`::warning::[ヒーローガード] ${l}`);
+      console.warn(`⚠⚠⚠ [ヒーローガード] ${l}`);
+    }
+  }
+  console.log(`[ヒーローガード] 全${htmlFiles.length}ページ検査 / 異常 ${heroBad} ページ`);
   console.log(`[リンクガード] 内部リンク総点検: 対象 ${htmlFiles.length} ページ / リンク切れ ${deadLinks.size} 件`);
   if (deadLinks.size) {
     const list = [...deadLinks.entries()]
